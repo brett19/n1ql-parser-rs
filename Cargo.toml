@@ -1,0 +1,16 @@
+[package]
+name = "n1ql-parser"
+version = "0.1.0"
+edition = "2021"
+description = "Faithful Rust port of Couchbase's Go parser/n1ql package (logos + lalrpop)"
+
+[dependencies]
+logos = "0.14.0"
+lalrpop-util = { version = "0.20.1", features = ["lexer"] }
+
+[build-dependencies]
+lalrpop = "0.20.1"
+
+[dev-dependencies]
+# Corpus test files store one JSON-encoded statement per line.
+serde_json = "1"

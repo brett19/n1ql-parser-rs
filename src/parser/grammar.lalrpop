@@ -1,0 +1,1394 @@
+// N1QL grammar (Phases 3-4).
+//
+// lalrpop has no yacc-style %left/%right/%nonassoc, so the precedence table in
+// n1ql.y:384-411 is reproduced as a rule ladder: one nonterminal per precedence
+// level, lowest (Expr/OR) to highest (Postfix/DOT). Left-recursive rules give
+// left associativity; prefix rules (NOT, unary minus) recurse on themselves for
+// right associativity.
+//
+// Statement coverage (Phase 4): SELECT/fullselect — projections, FROM with
+// joins/nest/unnest/comma, LET, WHERE, GROUP BY/HAVING/LETTING, ORDER BY,
+// LIMIT/OFFSET, set operations, and subqueries. DML/DDL and WITH are later.
+//
+// TODO: WITH/CTE, CASE, collection exprs (ANY/EVERY/ARRAY/FIRST/OBJECT), window
+// functions, USE hints detail, keyword-as-field-name after '.', namespace colon
+// form (default:bucket), heterogeneous comparison nesting (a = b < c).
+
+use crate::ast::{Expr, BinOp, IsKind};
+use crate::ast::expr::{
+    bin, mk_call, mk_nth_value, CollKind, CollXform, CollBinding, ObjectEntry,
+    NullsTreatment, FromFirstLast, WindowSpec, WindowFrame, FrameUnit, FrameExtent, FrameBound,
+};
+use crate::ast::stmt::{
+    Statement, SelectStmt, SelectBody, SetOp, Subselect, Projection, ResultTerm, Binding,
+    Group, GroupTerm, SortTerm, FromTerm, SimpleFromTerm, JoinType, JoinOp, JoinPredicate,
+    UseClause, IndexRef, JoinHint, mk_select,
+    InsertStmt, InsertSource, ValuesPair, KeyspaceRef,
+    UpdateStmt, SetTerm, UnsetTerm, UpdateFor, DeleteStmt,
+    MergeStmt, MergeActions, MergeUpdate, MergeDelete, MergeInsert,
+    WithBinding, path_to_expr,
+    CreateIndexStmt, IndexKey, IndexKeyAttr, DropIndexStmt,
+    CreateFunctionStmt, FuncParams, FuncBody, StatTarget, SeqOption,
+};
+use crate::token::Token;
+use crate::error::LexError;
+
+grammar;
+
+// ===== Entry points (mirror n1ql.go) =====
+pub Statement: Box<Statement> = <s:Stmt> ";"* => s;
+
+pub Expression: Box<Expr> = <Expr>;
+
+Stmt: Box<Statement> = {
+    <f:FullSelect> => Box::new(Statement::Select(*f)),
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    CreateStmt,
+    DropStmt,
+    AlterStmt,
+    BuildIndex,
+    UpdateStat,
+    Infer,
+    Grant,
+    Revoke,
+    Transaction,
+    "EXPLAIN" "FUNCTION" <name:FuncName> => Box::new(Statement::ExplainFunction { name }),
+    "EXPLAIN" <s:Stmt> => Box::new(Statement::Explain(s)),
+    "FLUSH" "COLLECTION" <k:NamedKeyspaceRef> => Box::new(Statement::FlushCollection { keyspace: k }),
+    "TRUNCATE" "COLLECTION" <k:NamedKeyspaceRef> => Box::new(Statement::FlushCollection { keyspace: k }),
+    "ADVISE" "INDEX"? <s:Stmt> => Box::new(Statement::Advise(s)),
+    "PREPARE" <opts:PrepOpt*> <n:PrepName?> <s:Stmt> => {
+        let force = opts.iter().any(|o| *o == "force");
+        let save = opts.iter().any(|o| *o == "save");
+        Box::new(Statement::Prepare { name: n, force, save, stmt: s })
+    },
+    "EXECUTE" "FUNCTION" <name:FuncName> "(" <args:ExprList?> ")" =>
+        Box::new(Statement::ExecuteFunction { name, args: args.unwrap_or_default() }),
+    "EXECUTE" <e:Expr> <u:("USING" <Expr>)?> =>
+        Box::new(Statement::Execute { expr: *e, using: u.map(|b| *b) }),
+};
+
+PrepOpt: &'static str = { "SAVE" => "save", "FORCE" => "force" };
+PrepName: String = <n:PrepNameId> FromOrAs => n;
+PrepNameId: String = { <s:"identifier"> => s, <s:"str"> => s };
+FromOrAs: () = { "FROM" => (), "AS" => () };
+
+// ===== INSERT / UPSERT =====
+
+Insert: Box<Statement> = {
+    <u:InsKw> "INTO" <k:KeyspaceRef> ValuesHeader? <vl:ValuesList> <r:Returning?>
+        => Box::new(Statement::Insert(InsertStmt {
+            upsert: u, keyspace: k, source: InsertSource::Values(vl), returning: r })),
+    <u:InsKw> "INTO" <k:KeyspaceRef> "(" <h:KeyValOptHeader> ")" <s:FullSelect> <r:Returning?>
+        => Box::new(Statement::Insert(InsertStmt {
+            upsert: u, keyspace: k,
+            source: InsertSource::Select { key: h.0, value: h.1, options: h.2, select: s },
+            returning: r })),
+};
+
+InsKw: bool = { "INSERT" => false, "UPSERT" => true };
+
+ValuesHeader: () = "(" "PRIMARY"? "KEY" "," "VALUE" ("," "OPTIONS")? ")" => ();
+
+KeyValOptHeader: (Expr, Option<Expr>, Option<Expr>) = {
+    "PRIMARY"? "KEY" <k:Expr> => (*k, None, None),
+    "PRIMARY"? "KEY" <k:Expr> "," "VALUE" <v:Expr> => (*k, Some(*v), None),
+    "PRIMARY"? "KEY" <k:Expr> "," "VALUE" <v:Expr> "," "OPTIONS" <o:Expr> => (*k, Some(*v), Some(*o)),
+    "PRIMARY"? "KEY" <k:Expr> "," "OPTIONS" <o:Expr> => (*k, None, Some(*o)),
+};
+
+ValuesList: Vec<ValuesPair> = {
+    <Values>,
+    <mut l:ValuesList> "," <n:NextValues> => { l.extend(n); l },
+};
+
+Values: Vec<ValuesPair> = "VALUES" <p:KeyValPair> => vec![p];
+
+NextValues: Vec<ValuesPair> = {
+    "VALUES" <p:KeyValPair> => vec![p],
+    <p:KeyValPair> => vec![p],
+};
+
+KeyValPair: ValuesPair = {
+    "(" <k:Expr> "," <v:Expr> ")" => ValuesPair { key: *k, value: *v, options: None },
+    "(" <k:Expr> "," <v:Expr> "," <o:Expr> ")" => ValuesPair { key: *k, value: *v, options: Some(*o) },
+};
+
+KeyspaceRef: KeyspaceRef = {
+    <p:KsPath> <a:AsAlias?> => KeyspaceRef { namespace: None, path: p, alias: a, param: None },
+    <ns:NsName> <p:KsPath> <a:AsAlias?> => KeyspaceRef { namespace: Some(ns), path: p, alias: a, param: None },
+    <e:ParamExpr> <a:AsAlias?> => KeyspaceRef { namespace: None, path: vec![], alias: a, param: Some(*e) },
+};
+
+KsPath: Vec<String> = {
+    <a:Alias> => vec![a],
+    <a:Alias> "." <b:Alias> => vec![a, b],
+    <a:Alias> "." <b:Alias> "." <c:Alias> => vec![a, b, c],
+};
+
+ParamExpr: Box<Expr> = {
+    <p:"named_param"> => Box::new(Expr::NamedParam(p)),
+    <p:"positional_param"> => Box::new(Expr::PositionalParam(p)),
+};
+
+Returning: Projection = "RETURNING" <ReturnProj>;
+
+ReturnProj: Projection = {
+    <t:CommaPlus<Project>> => Projection { distinct: false, raw: false, terms: t, exclude: vec![] },
+    RawKw <e:Expr> => Projection { distinct: false, raw: true,
+        terms: vec![ResultTerm { star: false, expr: Some(*e), alias: None }], exclude: vec![] },
+};
+
+// ===== UPDATE / DELETE / MERGE =====
+
+Update: Box<Statement> = {
+    "UPDATE" "optim_hints"? <k:KeyspaceRef> <u:Use?> <lt:Let?>
+        <s:SetClause> <un:UnsetClause?> <w:Where?> <l:Limit?> <r:Returning?>
+        => Box::new(Statement::Update(UpdateStmt {
+            keyspace: k, use_clause: u, lets: lt.unwrap_or_default(),
+            set: s, unset: un.unwrap_or_default(), where_: w, limit: l, returning: r })),
+    // UNSET-only form (n1ql.y:2626 `UPDATE ... unset ...`).
+    "UPDATE" "optim_hints"? <k:KeyspaceRef> <u:Use?> <lt:Let?>
+        <un:UnsetClause> <w:Where?> <l:Limit?> <r:Returning?>
+        => Box::new(Statement::Update(UpdateStmt {
+            keyspace: k, use_clause: u, lets: lt.unwrap_or_default(),
+            set: vec![], unset: un, where_: w, limit: l, returning: r })),
+};
+
+Delete: Box<Statement> = {
+    "DELETE" "optim_hints"? "FROM" <k:KeyspaceRef> <u:Use?> <lt:Let?>
+        <w:Where?> <lo:DelLimitOffset?> <r:Returning?>
+        => {
+            let (limit, offset) = lo.unwrap_or((None, None));
+            Box::new(Statement::Delete(DeleteStmt {
+                keyspace: k, use_clause: u, lets: lt.unwrap_or_default(),
+                where_: w, limit, offset, returning: r }))
+        },
+};
+
+// LIMIT/OFFSET in either order (n1ql.y:2592 `limit opt_offset` / 2597 `offset opt_limit`).
+DelLimitOffset: (Option<Expr>, Option<Expr>) = {
+    <l:Limit> <o:Offset?> => (Some(l), o),
+    <o:Offset> <l:Limit?> => (l, Some(o)),
+};
+
+Merge: Box<Statement> = {
+    "MERGE" "optim_hints"? "INTO" <k:KeyspaceRef> <u:Use?> "USING" <src:SimpleFromTerm>
+        "ON" <ok:OnKeyOpt?> <on:Expr> <lt:Let?> <a:MergeActions> <l:Limit?> <r:Returning?>
+        => Box::new(Statement::Merge(MergeStmt {
+            keyspace: k, use_clause: u, source: src, on_key: ok.is_some(), on: *on,
+            lets: lt.unwrap_or_default(), actions: a, limit: l, returning: r })),
+};
+
+OnKeyOpt: () = "PRIMARY"? "KEY" => ();
+
+SetClause: Vec<SetTerm> = "SET" <CommaPlus<SetTerm>>;
+UnsetClause: Vec<UnsetTerm> = "UNSET" <CommaPlus<UnsetTerm>>;
+
+SetTerm: SetTerm = <p:Path> "=" <v:Expr> <f:UpdateFor?> => SetTerm { path: *p, value: *v, update_for: f };
+UnsetTerm: UnsetTerm = <p:Path> <f:UpdateFor?> => UnsetTerm { path: *p, update_for: f };
+
+UpdateFor: UpdateFor = <d:("FOR" <CommaPlus<CollBinding>>)+> <w:CollWhen?> "END"
+    => UpdateFor { dimensions: d, when: w.map(|b| *b) };
+
+// l-value path: identifier with field/element access (no operators), optionally
+// rooted in a function call — the `META(x).path` SET/UNSET form (n1ql.y
+// function_meta_expr DOT path).
+Path: Box<Expr> = {
+    <name:PermittedIdent> => Box::new(Expr::Identifier { name, icase: false }),
+    <name:PermittedIdent> "(" <args:ExprList?> ")"
+        => mk_call(name, (false, false, args.unwrap_or_default()), (None, None, None)),
+    <p:Path> "." <n:PermittedIdent> => Box::new(Expr::Field { expr: p, name: n, icase: false }),
+    <p:Path> "[" <i:Expr> "]" => Box::new(Expr::Element { expr: p, index: i, icase: false }),
+};
+
+MergeActions: MergeActions = {
+    => MergeActions::default(),
+    "WHEN" "MATCHED" "THEN" "UPDATE" <mu:MergeUpdate> <di:MergeDelIns>
+        => MergeActions { update: Some(mu), delete: di.0, insert: di.1 },
+    "WHEN" "MATCHED" "THEN" "DELETE" <md:MergeDelete> <mi:MergeIns?>
+        => MergeActions { update: None, delete: Some(md), insert: mi },
+    "WHEN" "NOT" "MATCHED" "THEN" "INSERT" <mi:MergeInsert>
+        => MergeActions { update: None, delete: None, insert: Some(mi) },
+};
+
+MergeDelIns: (Option<MergeDelete>, Option<MergeInsert>) = {
+    => (None, None),
+    "WHEN" "MATCHED" "THEN" "DELETE" <md:MergeDelete> <mi:MergeIns?> => (Some(md), mi),
+    "WHEN" "NOT" "MATCHED" "THEN" "INSERT" <mi:MergeInsert> => (None, Some(mi)),
+};
+
+MergeIns: MergeInsert = "WHEN" "NOT" "MATCHED" "THEN" "INSERT" <MergeInsert>;
+
+MergeUpdate: MergeUpdate = {
+    <s:SetClause> <un:UnsetClause?> <w:Where?> => MergeUpdate { set: s, unset: un.unwrap_or_default(), where_: w },
+    <un:UnsetClause> <w:Where?> => MergeUpdate { set: vec![], unset: un, where_: w },
+};
+
+MergeDelete: MergeDelete = <w:Where?> => MergeDelete { where_: w };
+
+MergeInsert: MergeInsert = {
+    <e:Expr> <w:Where?> => MergeInsert { key: None, value: *e, options: None, where_: w },
+    "(" <h:KeyValOptHeader> ")" <w:Where?>
+        => MergeInsert { key: Some(h.0), value: h.1.unwrap_or(Expr::Null), options: h.2, where_: w },
+    // positional key/value[/options] form (n1ql.y:2478, 2485)
+    "(" <k:Expr> "," <v:Expr> ")" <w:Where?>
+        => MergeInsert { key: Some(*k), value: *v, options: None, where_: w },
+    "(" <k:Expr> "," <v:Expr> "," <o:Expr> ")" <w:Where?>
+        => MergeInsert { key: Some(*k), value: *v, options: Some(*o), where_: w },
+};
+
+// ===== SELECT =====
+
+FullSelect: Box<SelectStmt> = {
+    <w:WithClause?> <b:SelectTerms> <o:OrderBy?> => mk_select(w, *b, o, None, None),
+    <w:WithClause?> <b:SelectTerms> <o:OrderBy?> <l:Limit> <off:Offset?> => mk_select(w, *b, o, Some(l), off),
+    <w:WithClause?> <b:SelectTerms> <o:OrderBy?> <off:Offset> <l:Limit?> => mk_select(w, *b, o, l, Some(off)),
+};
+
+// WITH / CTE clause.
+WithClause: Vec<WithBinding> = {
+    "WITH" <CommaPlus<WithTerm>>,
+    "WITH" "RECURSIVE" <l:CommaPlus<WithTerm>>
+        => l.into_iter().map(|mut b| { b.recursive = true; b }).collect(),
+};
+
+// with_term: alias AS paren_expr [CYCLE exprs RESTRICT] [OPTIONS object]
+WithTerm: WithBinding = {
+    <a:Alias> "AS" "(" <e:Expr> ")" WithCycle? WithOptions? => WithBinding { alias: a, expr: *e, recursive: false },
+    <a:Alias> "AS" "(" <s:FullSelect> ")" WithCycle? WithOptions? => WithBinding { alias: a, expr: Expr::Subquery(s), recursive: false },
+};
+
+WithCycle: () = "CYCLE" ExprList "RESTRICT" => ();
+// OPTIONS object literal only (bounded) — a general expr here is ambiguous before
+// the following SelectTerms.
+WithOptions: () = "OPTIONS" "{" Comma<Member> "}" => ();
+
+// Mirrors n1ql.y select_terms: the base is a bare Subselect; a parenthesized
+// subquery (SubqueryExpr) only appears immediately followed by a setop, never
+// standalone — this is what keeps `(FullSelect)` here from colliding with the
+// subquery-expression `(FullSelect)` in `Primary`.
+SelectTerms: Box<SelectBody> = {
+    <s:Subselect> => Box::new(SelectBody::Select(s)),
+    <l:SelectTerms> <op:SetOpKw> <r:SelectTerm> => Box::new(SelectBody::SetOp { left: l, op, right: r }),
+    <le:SubqueryExpr> <op:SetOpKw> <r:SelectTerm> => Box::new(SelectBody::SetOp { left: le, op, right: r }),
+};
+
+SelectTerm: Box<SelectBody> = {
+    <s:Subselect> => Box::new(SelectBody::Select(s)),
+    <e:SubqueryExpr> => e,
+};
+
+SubqueryExpr: Box<SelectBody> = "(" <f:FullSelect> ")" => Box::new(SelectBody::Subquery(f));
+
+SetOpKw: SetOp = {
+    "UNION" => SetOp::Union,
+    "UNION" "ALL" => SetOp::UnionAll,
+    "INTERSECT" => SetOp::Intersect,
+    "INTERSECT" "ALL" => SetOp::IntersectAll,
+    "EXCEPT" => SetOp::Except,
+    "EXCEPT" "ALL" => SetOp::ExceptAll,
+};
+
+Subselect: Box<Subselect> = {
+    // select_from
+    "SELECT" "optim_hints"? <p:Projection> <f:From?> <lt:Let?> <w:Where?> <g:Group?> WindowClause?
+        => Box::new(Subselect { projection: p, from: f, lets: lt.unwrap_or_default(), where_: w, group: g }),
+    // from_select
+    <f:From> <lt:Let?> <w:Where?> <g:Group?> WindowClause? "SELECT" "optim_hints"? <p:Projection>
+        => Box::new(Subselect { projection: p, from: Some(f), lets: lt.unwrap_or_default(), where_: w, group: g }),
+};
+
+// ===== Projection =====
+
+Projection: Projection = {
+    <q:Quantifier?> <terms:CommaPlus<Project>> <x:Exclude?>
+        => Projection { distinct: q.unwrap_or(false), raw: false, terms, exclude: x.unwrap_or_default() },
+    <q:Quantifier?> RawKw <e:Expr> <a:AsAlias?>
+        => Projection { distinct: q.unwrap_or(false), raw: true,
+                        terms: vec![ResultTerm { star: false, expr: Some(*e), alias: a }],
+                        exclude: vec![] },
+};
+
+RawKw: () = { "RAW" => (), "ELEMENT" => (), "VALUE" => () };
+
+Exclude: Vec<Expr> = "EXCLUDE" <CommaPlus<ExprBare>>;
+
+Project: ResultTerm = {
+    "*" => ResultTerm { star: true, expr: None, alias: None },
+    <e:Expr> <a:AsAlias?> => match (*e, a) {
+        // `expr.*` is parsed in the postfix chain as FieldStar; surface it here
+        // as a star projection with a prefix expression.
+        (Expr::FieldStar(inner), None) => ResultTerm { star: true, expr: Some(*inner), alias: None },
+        (other, alias) => ResultTerm { star: false, expr: Some(other), alias },
+    },
+};
+
+// ===== FROM =====
+
+From: FromTerm = "FROM" <FromTerms>;
+
+FromTerms: FromTerm = {
+    <FromTerm>,
+    <l:FromTerms> "," <lat:"LATERAL"?> <r:FromTerm>
+        => FromTerm::CommaJoin { left: Box::new(l), lateral: lat.is_some(), right: Box::new(r) },
+};
+
+FromTerm: FromTerm = {
+    <s:SimpleFromTerm> => FromTerm::Term(s),
+    <l:FromTerm> <jt:JoinType?> <op:JoinKw> <lat:"LATERAL"?> <r:SimpleFromTerm> <on:JoinPred>
+        => FromTerm::Join { left: Box::new(l), join_type: jt.unwrap_or(JoinType::Inner), op,
+                            lateral: lat.is_some(), right: r, on },
+    <l:FromTerm> <jt:JoinType?> <u:UnnestKw> <e:Expr> <a:AsAlias?>
+        => FromTerm::Unnest { left: Box::new(l), join_type: jt.unwrap_or(JoinType::Inner),
+                              flatten: u, expr: *e, alias: a },
+};
+
+JoinKw: JoinOp = { "JOIN" => JoinOp::Join, "NEST" => JoinOp::Nest };
+UnnestKw: bool = { "UNNEST" => false, "FLATTEN" => true };
+
+JoinType: JoinType = {
+    "INNER" => JoinType::Inner,
+    "LEFT" "OUTER"? => JoinType::LeftOuter,
+    "RIGHT" "OUTER"? => JoinType::RightOuter,
+};
+
+JoinPred: JoinPredicate = {
+    "ON" <e:Expr> => JoinPredicate::On(*e),
+    "ON" <p:"PRIMARY"?> "KEYS" <e:Expr>
+        => JoinPredicate::OnKeys { primary: p.is_some(), single: false, validate: false, expr: *e, for_alias: None },
+    "ON" <p:"PRIMARY"?> "KEYS" "VALIDATE" <e:Expr>
+        => JoinPredicate::OnKeys { primary: p.is_some(), single: false, validate: true, expr: *e, for_alias: None },
+    "ON" <p:"PRIMARY"?> "KEY" <e:Expr> <f:("FOR" <Alias>)?>
+        => JoinPredicate::OnKeys { primary: p.is_some(), single: true, validate: false, expr: *e, for_alias: f },
+};
+
+SimpleFromTerm: SimpleFromTerm = {
+    <e:Expr> <a:AsAlias?> <u:Use?> => SimpleFromTerm { expr: *e, namespace: None, alias: a, use_clause: u },
+    <ns:NsName> <p:KsPath> <a:AsAlias?> <u:Use?>
+        => SimpleFromTerm { expr: path_to_expr(p), namespace: Some(ns), alias: a, use_clause: u },
+};
+
+// namespace prefix: `default:` (via the synthesized NamespaceId token) or
+// `system:` (SYSTEM is not a permitted-identifier, so this is conflict-free).
+NsName: String = {
+    <id:"namespace_id"> ":" => id,
+    "SYSTEM" ":" => "system".to_string(),
+};
+
+Use: UseClause = "USE" <UseBody>;
+
+// Mirrors Go `use_options` (n1ql.y:1798-1828): use_keys / use_index / join_hint,
+// plus the four combinations (index+hint, hint+index, keys+hint, hint+keys).
+UseBody: UseClause = {
+    <k:UseKeysPart> <jh:JoinHintPart?>
+        => UseClause { keys: Some(*k.0), primary_keys: k.1, validate_keys: k.2,
+                       indexes: vec![], join_hint: jh },
+    <ix:UseIndexPart> <jh:JoinHintPart?>
+        => UseClause { keys: None, primary_keys: false, validate_keys: false,
+                       indexes: ix, join_hint: jh },
+    <jh:JoinHintPart>
+        => UseClause { keys: None, primary_keys: false, validate_keys: false,
+                       indexes: vec![], join_hint: Some(jh) },
+    <jh:JoinHintPart> <ix:UseIndexPart>
+        => UseClause { keys: None, primary_keys: false, validate_keys: false,
+                       indexes: ix, join_hint: Some(jh) },
+    <jh:JoinHintPart> <k:UseKeysPart>
+        => UseClause { keys: Some(*k.0), primary_keys: k.1, validate_keys: k.2,
+                       indexes: vec![], join_hint: Some(jh) },
+};
+
+UseKeysPart: (Box<Expr>, bool, bool) =
+    <p:"PRIMARY"?> "KEYS" <v:"VALIDATE"?> <e:Expr> => (e, p.is_some(), v.is_some());
+
+UseIndexPart: Vec<IndexRef> = "INDEX" "(" <CommaPlus<IndexRefItem>> ")";
+
+JoinHintPart: JoinHint = {
+    "NL" => JoinHint::NestedLoop,
+    "HASH" "(" HashOption ")" => JoinHint::Hash,
+};
+
+HashOption: () = { "BUILD" => (), "PROBE" => () };
+
+IndexRefItem: IndexRef = {
+    <n:Alias?> <u:("USING" <IndexType>)?> => IndexRef { name: n, using: u },
+    "PRIMARY" <u:("USING" <IndexType>)?> => IndexRef { name: None, using: u },
+};
+
+IndexType: String = {
+    "GSI" => "gsi".to_string(),
+    "FTS" => "fts".to_string(),
+    "VIEW" => "view".to_string(),
+};
+
+// ===== LET / WHERE / GROUP / ORDER / LIMIT / OFFSET =====
+
+Let: Vec<Binding> = "LET" <CommaPlus<Binding>>;
+Letting: Vec<Binding> = "LETTING" <CommaPlus<Binding>>;
+
+Binding: Binding = <a:Alias> "=" <e:Expr> => Binding { alias: a, expr: *e };
+
+Where: Expr = "WHERE" <e:Expr> => *e;
+
+Group: Group = {
+    "GROUP" "BY" <terms:CommaPlus<GroupTerm>> <ga:GroupAs?> <lt:Letting?> <h:Having?>
+        => Group { terms, group_as: ga, letting: lt.unwrap_or_default(), having: h },
+    <lt:Letting> => Group { terms: vec![], group_as: None, letting: lt, having: None },
+};
+
+GroupTerm: GroupTerm = <e:Expr> <a:AsAlias?> => GroupTerm { expr: *e, alias: a };
+GroupAs: String = "GROUP" "AS" <Alias>;
+Having: Expr = "HAVING" <e:Expr> => *e;
+
+OrderBy: Vec<SortTerm> = "ORDER" "BY" <CommaPlus<SortTerm>>;
+
+SortTerm: SortTerm = <e:Expr> <d:SortDir?> <n:SortNulls?> => SortTerm { expr: *e, dir: d, nulls: n };
+
+// opt_dir: ASC | DESC | ident | param (the latter two are dynamic directions).
+SortDir: Expr = {
+    "ASC" => Expr::Str("asc".to_string()),
+    "DESC" => Expr::Str("desc".to_string()),
+    <id:PermittedIdent> => Expr::Identifier { name: id, icase: false },
+    <p:ParamExpr> => *p,
+};
+
+SortNulls: Expr = {
+    "NULLS" "FIRST" => Expr::Str("first".to_string()),
+    "NULLS" "LAST" => Expr::Str("last".to_string()),
+    "NULLS" <id:PermittedIdent> => Expr::Identifier { name: id, icase: false },
+    "NULLS" <p:ParamExpr> => *p,
+};
+
+Limit: Expr = "LIMIT" <e:Expr> => *e;
+Offset: Expr = "OFFSET" <e:Expr> => *e;
+
+// ===== Aliases =====
+
+AsAlias: String = {
+    "AS" <Alias>,
+    <Alias>,
+};
+
+// permitted_identifiers (n1ql.y): IDENT plus the alias_identifiers keyword set.
+// These keywords are usable as identifiers, field names, function names, and
+// aliases. Their Token variants carry no text, so they map to canonical
+// lowercase. ORDER is omitted to avoid an ORDER BY conflict (lalrpop has no
+// precedence to resolve it the way yacc's `%left ORDER` does).
+PermittedIdent: String = {
+    <s:"identifier"> => s,
+    "DEFAULT" => "default".to_string(),
+    "USER" => "user".to_string(),
+    "USERS" => "users".to_string(),
+    "SEQUENCE" => "sequence".to_string(),
+    "DENSE" => "dense".to_string(),
+    "MULTI" => "multi".to_string(),
+    "SPARSE" => "sparse".to_string(),
+    "VECTOR" => "vector".to_string(),
+    "CYCLE" => "cycle".to_string(),
+    "SOURCE" => "source".to_string(),
+    "CATALOG" => "catalog".to_string(),
+    "CONSUME" => "consume".to_string(),
+    "TYPE" => "type".to_string(),
+    "SNAPSHOT" => "snapshot".to_string(),
+    "TIMESTAMP" => "timestamp".to_string(),
+    "CREDENTIALSTORE" => "credentialstore".to_string(),
+    "EXTERNAL" => "external".to_string(),
+};
+
+Alias: String = <PermittedIdent>;
+
+// Field name after `.` — unambiguous, so accepts permitted_identifiers plus
+// keywords that commonly appear as field/JSON keys (e.g. plan introspection
+// `v.using`, `v.index`).
+FieldName: String = {
+    <PermittedIdent>,
+    "USING" => "using".to_string(),
+    "INDEX" => "index".to_string(),
+    "KEY" => "key".to_string(),
+    "KEYS" => "keys".to_string(),
+    "VALUE" => "value".to_string(),
+    "FIRST" => "first".to_string(),
+    "LAST" => "last".to_string(),
+};
+
+// ===== DDL: CREATE / DROP (index, scope, collection, function) =====
+
+CreateStmt: Box<Statement> = {
+    "CREATE" "PRIMARY" "INDEX" <n:IndexName?> <ine:IfNotExists?> "ON" <k:NamedKeyspaceRef> IndexPartition? <u:IndexUsing> <w:DdlWith?>
+        => Box::new(Statement::CreateIndex(CreateIndexStmt {
+            name: n, primary: true, vector: false, keyspace: k, keys: vec![],
+            if_not_exists: ine.is_some(), where_: None, using: u, with: w })),
+    "CREATE" "PRIMARY" "INDEX" "IF" "NOT" "EXISTS" <n:IndexName> "ON" <k:NamedKeyspaceRef> IndexPartition? <u:IndexUsing> <w:DdlWith?>
+        => Box::new(Statement::CreateIndex(CreateIndexStmt {
+            name: Some(n), primary: true, vector: false, keyspace: k, keys: vec![],
+            if_not_exists: true, where_: None, using: u, with: w })),
+    "CREATE" <v:"VECTOR"?> "INDEX" <n:IndexName> <ine:IfNotExists?> "ON" <k:NamedKeyspaceRef>
+        "(" <keys:CommaPlus<IndexKey>> ")" IndexInclude? IndexPartition? <iw:IndexWhere?> <u:IndexUsing> <w:DdlWith?>
+        => Box::new(Statement::CreateIndex(CreateIndexStmt {
+            name: Some(n), primary: false, vector: v.is_some(), keyspace: k, keys,
+            if_not_exists: ine.is_some(), where_: iw, using: u, with: w })),
+    "CREATE" <v:"VECTOR"?> "INDEX" "IF" "NOT" "EXISTS" <n:IndexName> "ON" <k:NamedKeyspaceRef>
+        "(" <keys:CommaPlus<IndexKey>> ")" IndexInclude? IndexPartition? <iw:IndexWhere?> <u:IndexUsing> <w:DdlWith?>
+        => Box::new(Statement::CreateIndex(CreateIndexStmt {
+            name: Some(n), primary: false, vector: v.is_some(), keyspace: k, keys,
+            if_not_exists: true, where_: iw, using: u, with: w })),
+    "CREATE" "SCOPE" <s:NamedKeyspaceRef> <ine:IfNotExists?>
+        => Box::new(Statement::CreateScope { scope: s, if_not_exists: ine.is_some() }),
+    "CREATE" "SCOPE" "IF" "NOT" "EXISTS" <s:NamedKeyspaceRef>
+        => Box::new(Statement::CreateScope { scope: s, if_not_exists: true }),
+    "CREATE" "COLLECTION" <k:NamedKeyspaceRef> <ine:IfNotExists?> <w:DdlWith?>
+        => Box::new(Statement::CreateCollection { keyspace: k, if_not_exists: ine.is_some(), with: w }),
+    "CREATE" "COLLECTION" "IF" "NOT" "EXISTS" <k:NamedKeyspaceRef> <w:DdlWith?>
+        => Box::new(Statement::CreateCollection { keyspace: k, if_not_exists: true, with: w }),
+    "CREATE" <orr:OrReplace> "FUNCTION" <ine:IfNotExists?> <name:FuncName>
+        "(" <p:ParmList> ")" IfNotExists? <body:FuncBody>
+        => Box::new(Statement::CreateFunction(CreateFunctionStmt {
+            name, or_replace: orr, if_not_exists: ine.is_some(), params: p, body })),
+    "CREATE" "SEQUENCE" <name:FuncName> <ine:IfNotExists?> <opts:SeqOption*>
+        => Box::new(Statement::CreateSequence { name, if_not_exists: ine.is_some(), options: opts }),
+    "CREATE" "SEQUENCE" "IF" "NOT" "EXISTS" <name:FuncName> <opts:SeqOption*>
+        => Box::new(Statement::CreateSequence { name, if_not_exists: true, options: opts }),
+    "CREATE" "GROUP" <ine:IfNotExists?> <name:PermittedIdent> GroupOpt*
+        => Box::new(Statement::CreateGroup { name, if_not_exists: ine.is_some() }),
+    "CREATE" "USER" <ine:IfNotExists?> <u:GranteeName> UserOpt*
+        => Box::new(Statement::CreateUser { user: u, if_not_exists: ine.is_some() }),
+    "CREATE" BucketKw <ine:IfNotExists?> <name:PermittedIdent> <w:DdlWith?>
+        => Box::new(Statement::CreateBucket { name, if_not_exists: ine.is_some(), with: w }),
+};
+
+BucketKw: () = { "BUCKET" => (), "DATABASE" => () };
+
+// User attribute options (n1ql.y user_opt) — parsed, not retained.
+UserOpt: () = {
+    "PASSWORD" ParamOrStr => (),
+    "WITH" "str" => (),
+    "GROUPS" CommaPlus<PermittedIdent> => (),
+    "GROUP" PermittedIdent => (),
+    "NO" "GROUPS" => (),
+};
+
+ParamOrStr: () = { "str" => (), "named_param" => (), "positional_param" => () };
+
+DropStmt: Box<Statement> = {
+    "DROP" "PRIMARY" "INDEX" <n:IndexName?> <ie:IfExists?> "ON" <k:NamedKeyspaceRef> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: n, primary: true, vector: false, if_exists: ie.is_some(), using: u })),
+    "DROP" "PRIMARY" "INDEX" "IF" "EXISTS" <n:IndexName> "ON" <k:NamedKeyspaceRef> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: Some(n), primary: true, vector: false, if_exists: true, using: u })),
+    "DROP" <v:"VECTOR"?> "INDEX" <n:IndexName> <ie:IfExists?> "ON" <k:NamedKeyspaceRef> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: Some(n), primary: false, vector: v.is_some(), if_exists: ie.is_some(), using: u })),
+    "DROP" <v:"VECTOR"?> "INDEX" "IF" "EXISTS" <n:IndexName> "ON" <k:NamedKeyspaceRef> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: Some(n), primary: false, vector: v.is_some(), if_exists: true, using: u })),
+    // Dotted form (n1ql.y:4243): `DROP [VECTOR] INDEX <ks> . <idx> [IF EXISTS]`.
+    "DROP" <v:"VECTOR"?> "INDEX" <k:SimpleNamedKeyspaceRef> "." <n:IndexName> <ie:IfExists?> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: Some(n), primary: false, vector: v.is_some(), if_exists: ie.is_some(), using: u })),
+    // n1ql.y:4248: IF EXISTS before the keyspace ref.
+    "DROP" <v:"VECTOR"?> "INDEX" "IF" "EXISTS" <k:SimpleNamedKeyspaceRef> "." <n:IndexName> <u:IndexUsing>
+        => Box::new(Statement::DropIndex(DropIndexStmt {
+            keyspace: k, name: Some(n), primary: false, vector: v.is_some(), if_exists: true, using: u })),
+    "DROP" "SCOPE" <s:NamedKeyspaceRef> <ie:IfExists?>
+        => Box::new(Statement::DropScope { scope: s, if_exists: ie.is_some() }),
+    "DROP" "SCOPE" "IF" "EXISTS" <s:NamedKeyspaceRef>
+        => Box::new(Statement::DropScope { scope: s, if_exists: true }),
+    "DROP" "COLLECTION" <k:NamedKeyspaceRef> <ie:IfExists?>
+        => Box::new(Statement::DropCollection { keyspace: k, if_exists: ie.is_some() }),
+    "DROP" "COLLECTION" "IF" "EXISTS" <k:NamedKeyspaceRef>
+        => Box::new(Statement::DropCollection { keyspace: k, if_exists: true }),
+    "DROP" "FUNCTION" <name:FuncName> <ie:IfExists?>
+        => Box::new(Statement::DropFunction { name, if_exists: ie.is_some() }),
+    "DROP" "FUNCTION" "IF" "EXISTS" <name:FuncName>
+        => Box::new(Statement::DropFunction { name, if_exists: true }),
+    "DROP" "SEQUENCE" <name:FuncName> <ie:IfExists?>
+        => Box::new(Statement::DropSequence { name, if_exists: ie.is_some() }),
+    "DROP" "SEQUENCE" "IF" "EXISTS" <name:FuncName>
+        => Box::new(Statement::DropSequence { name, if_exists: true }),
+    "DROP" "GROUP" <ie:IfExists?> <name:PermittedIdent>
+        => Box::new(Statement::DropGroup { name, if_exists: ie.is_some() }),
+    "DROP" "USER" <ie:IfExists?> <u:GranteeName>
+        => Box::new(Statement::DropUser { user: u, if_exists: ie.is_some() }),
+    "DROP" BucketKw <ie:IfExists?> <name:PermittedIdent>
+        => Box::new(Statement::DropBucket { name, if_exists: ie.is_some() }),
+};
+
+// ===== BUILD INDEX (n1ql.y:4301) =====
+BuildIndex: Box<Statement> = {
+    "BUILD" "INDEX" "ON" <k:NamedKeyspaceRef> "(" <e:ExprList> ")" <u:IndexUsing>
+        => Box::new(Statement::BuildIndex { keyspace: k, exprs: e, using: u }),
+};
+
+// ===== ALTER =====
+AlterStmt: Box<Statement> = {
+    "ALTER" "SEQUENCE" <name:FuncName> <opts:SeqOption+>
+        => Box::new(Statement::AlterSequence { name, options: opts }),
+    "ALTER" "GROUP" <name:PermittedIdent> GroupOpt*
+        => Box::new(Statement::AlterGroup { name }),
+    // ALTER INDEX (ON form; n1ql.y:4288). WITH is mandatory.
+    "ALTER" <v:"VECTOR"?> "INDEX" <n:IndexName> "ON" <k:NamedKeyspaceRef> <u:IndexUsing> <w:DdlWith>
+        => Box::new(Statement::AlterIndex { keyspace: k, name: n, vector: v.is_some(), using: u, with: w }),
+    // ALTER INDEX (dotted form; n1ql.y:4283): `ALTER [VECTOR] INDEX <ks> . <idx>`.
+    // No IF EXISTS in this form; uses the fixed-arity SimpleNamedKeyspaceRef.
+    "ALTER" <v:"VECTOR"?> "INDEX" <k:SimpleNamedKeyspaceRef> "." <n:IndexName> <u:IndexUsing> <w:DdlWith>
+        => Box::new(Statement::AlterIndex { keyspace: k, name: n, vector: v.is_some(), using: u, with: w }),
+    "ALTER" "USER" <u:GranteeName> UserOpt*
+        => Box::new(Statement::AlterUser { user: u }),
+    "ALTER" BucketKw <name:PermittedIdent> <w:DdlWith>
+        => Box::new(Statement::AlterBucket { name, with: w }),
+};
+
+GroupOpt: () = {
+    "WITH" "str" => (),
+    "ROLES" RoleList => (),
+    "NO" "ROLES" => (),
+    "ROLE" RoleItem => (),
+};
+
+RoleList: () = <CommaPlus<RoleItem>> => ();
+// role_name with optional `ON keyspace_scope` (n1ql.y group_role_list_item).
+RoleItem: () = <PermittedIdent> ("ON" <NamedKeyspaceRef>)? => ();
+
+SeqOption: SeqOption = {
+    "WITH" <e:Expr> => SeqOption { name: "with".to_string(), value: Some(*e) },
+    "START" "WITH" <e:Expr> => SeqOption { name: "start".to_string(), value: Some(*e) },
+    // bare RESTART only; `RESTART WITH x` parses as two options (RESTART + WITH x)
+    // to avoid the shift/reduce ambiguity with the standalone `WITH <expr>` option.
+    "RESTART" => SeqOption { name: "restart".to_string(), value: None },
+    "INCREMENT" "BY" <e:Expr> => SeqOption { name: "increment".to_string(), value: Some(*e) },
+    "NO" "MAXVALUE" => SeqOption { name: "maxvalue".to_string(), value: None },
+    "MAXVALUE" <e:Expr> => SeqOption { name: "maxvalue".to_string(), value: Some(*e) },
+    "NO" "MINVALUE" => SeqOption { name: "minvalue".to_string(), value: None },
+    "MINVALUE" <e:Expr> => SeqOption { name: "minvalue".to_string(), value: Some(*e) },
+    "NO" "CYCLE" => SeqOption { name: "cycle".to_string(), value: None },
+    "CYCLE" => SeqOption { name: "cycle".to_string(), value: None },
+    "NO" "CACHE" => SeqOption { name: "cache".to_string(), value: None },
+    "CACHE" <e:Expr> => SeqOption { name: "cache".to_string(), value: Some(*e) },
+};
+
+// ===== INFER =====
+Infer: Box<Statement> = {
+    "INFER" KsColl? <k:NamedKeyspaceRef> <w:DdlWith?>
+        => Box::new(Statement::Infer { keyspace: k, with: w }),
+    // n1ql.y:861 `INFER expr`. Restricted to expr starts that can't begin a
+    // NamedKeyspaceRef (object literal / parameter), keeping it conflict-free.
+    "INFER" <e:InferExprArg> <w:DdlWith?>
+        => Box::new(Statement::InferExpr { expr: *e, with: w }),
+};
+
+// Expression arguments to INFER that don't collide with NamedKeyspaceRef.
+InferExprArg: Box<Expr> = {
+    "{" <m:Comma<Member>> "}" => Box::new(Expr::Object(m)),
+    <p:"named_param"> => Box::new(Expr::NamedParam(p)),
+    <p:"positional_param"> => Box::new(Expr::PositionalParam(p)),
+};
+
+// ===== GRANT / REVOKE (role forms; n1ql.y:3282, 3576) =====
+Grant: Box<Statement> = {
+    "GRANT" <r:GrantRoleList> <ks:GrantOn?> "TO" <t:GrantTargets>
+        => Box::new(Statement::Grant { roles: r, keyspaces: ks.unwrap_or_default(),
+                                       targets: t.1, groups: t.0 }),
+};
+
+Revoke: Box<Statement> = {
+    "REVOKE" <r:GrantRoleList> <ks:GrantOn?> "FROM" <t:GrantTargets>
+        => Box::new(Statement::Revoke { roles: r, keyspaces: ks.unwrap_or_default(),
+                                        targets: t.1, groups: t.0 }),
+};
+
+// Grantee list with an optional leading USER[S]/GROUP[S] keyword (n1ql.y has
+// both `TO user_list` and `TO user_users user_list`). Conflict-free because
+// GranteeName is the raw identifier terminal — it can't be the USER/USERS
+// keyword, so a leading USER/USERS is unambiguously the keyword (matching how
+// yacc resolves it by shift). Returns (is_groups, names).
+GrantTargets: (bool, Vec<String>) = {
+    <g:UserGroupKw> <l:CommaPlus<GranteeName>> => (g, l),
+    <l:CommaPlus<GranteeName>> => (false, l),
+};
+
+GrantOn: Vec<KeyspaceRef> = "ON" <CommaPlus<NamedKeyspaceRef>>;
+
+// role names: permitted idents plus the SELECT/INSERT/UPDATE/DELETE keywords
+// (n1ql.y role_name). Backtick-quoted roles lex as identifiers → PermittedIdent.
+GrantRoleList: Vec<String> = CommaPlus<RoleName>;
+RoleName: String = {
+    PermittedIdent,
+    "SELECT" => "select".to_string(),
+    "INSERT" => "insert".to_string(),
+    "UPDATE" => "update".to_string(),
+    "DELETE" => "delete".to_string(),
+};
+
+// USER[S] / GROUP[S] keyword before the grantee list; true => groups.
+UserGroupKw: bool = {
+    "USER" => false,
+    "USERS" => false,
+    "GROUP" => true,
+    "GROUPS" => true,
+};
+
+// grantee/user/group name: a raw identifier (plain or backtick), optionally
+// namespace-qualified (`local`:`user2`). Deliberately NOT PermittedIdent — that
+// includes the USER/USERS keywords and would clash with the optional leading
+// USER[S]/GROUP[S] keyword in GrantTargets.
+GranteeName: String = {
+    <a:"identifier"> => a,
+    <a:"identifier"> ":" <b:"identifier"> => format!("{a}:{b}"),
+};
+
+// ===== UPDATE STATISTICS / ANALYZE =====
+
+UpdateStat: Box<Statement> = {
+    "UPDATE" "STATISTICS" "FOR"? <k:NamedKeyspaceRef> "(" <t:CommaPlus<StatTerm>> ")" <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::Terms(t), with: w }),
+    "UPDATE" "STATISTICS" "FOR"? <k:NamedKeyspaceRef> "DELETE" "(" <t:CommaPlus<ExprBare>> ")"
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::DeleteTerms(t), with: None }),
+    "UPDATE" "STATISTICS" "FOR"? <k:NamedKeyspaceRef> "DELETE" "ALL"
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::DeleteAll, with: None }),
+    "UPDATE" "STATISTICS" "FOR"? <k:NamedKeyspaceRef> "INDEX" "(" <e:CommaPlus<ExprBare>> ")" IndexUsing <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::Index(e), with: w }),
+    "UPDATE" "STATISTICS" "FOR"? <k:NamedKeyspaceRef> "INDEX" "ALL" IndexUsing <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::IndexAll, with: w }),
+    "ANALYZE" KsColl? <k:NamedKeyspaceRef> "(" <t:CommaPlus<StatTerm>> ")" <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::Terms(t), with: w }),
+    "ANALYZE" KsColl? <k:NamedKeyspaceRef> "DELETE" "STATISTICS" "(" <t:CommaPlus<ExprBare>> ")"
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::DeleteTerms(t), with: None }),
+    "ANALYZE" KsColl? <k:NamedKeyspaceRef> "DELETE" "STATISTICS"
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::DeleteAll, with: None }),
+    "ANALYZE" KsColl? <k:NamedKeyspaceRef> "INDEX" "(" <e:CommaPlus<ExprBare>> ")" IndexUsing <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::Index(e), with: w }),
+    "ANALYZE" KsColl? <k:NamedKeyspaceRef> "INDEX" "ALL" IndexUsing <w:DdlWith?>
+        => Box::new(Statement::UpdateStatistics { keyspace: k, target: StatTarget::IndexAll, with: w }),
+};
+
+KsColl: () = { "KEYSPACE" => (), "COLLECTION" => () };
+
+// Statistics term: an expr, optionally with an index-key ALL/DISTINCT prefix
+// (n1ql.y index_term/all_expr). The flag is parsed but not retained.
+StatTerm: Expr = {
+    <e:ExprBare> => e,
+    "DISTINCT" <e:ExprBare> => e,
+    "ALL" <e:ExprBare> => e,
+    "ALL" "DISTINCT" <e:ExprBare> => e,
+};
+
+// ===== Transactions =====
+
+Transaction: Box<Statement> = {
+    StartOrBegin Txn? IsolationLevel? => Box::new(Statement::StartTransaction),
+    "COMMIT" Txn? => Box::new(Statement::CommitTransaction),
+    "ROLLBACK" Txn? <sp:SavepointTo?> => Box::new(Statement::RollbackTransaction { savepoint: sp }),
+    "SAVEPOINT" <n:PermittedIdent> => Box::new(Statement::Savepoint(n)),
+    "SET" "TRANSACTION" IsolationLevel => Box::new(Statement::SetTransactionIsolation),
+};
+
+StartOrBegin: () = { "START" => (), "BEGIN" => () };
+Txn: () = { "TRAN" => (), "TRANSACTION" => (), "WORK" => () };
+SavepointTo: String = "TO" "SAVEPOINT" <PermittedIdent>;
+IsolationLevel: () = "ISOLATION" "LEVEL" "READ" "COMMITTED" => ();
+
+IfNotExists: () = "IF" "NOT" "EXISTS" => ();
+IfExists: () = "IF" "EXISTS" => ();
+IndexName: String = <PermittedIdent>;
+NamedKeyspaceRef: KeyspaceRef = <ns:NsName?> <p:KsPath>
+    => KeyspaceRef { namespace: ns, path: p, alias: None, param: None };
+
+// n1ql.y:4007 `simple_named_keyspace_ref`. Unlike `NamedKeyspaceRef`/`KsPath`
+// (variable 1-3 dotted parts), this has FIXED arity: either a bare keyspace
+// name, or the full `ns:a.b.c` four-part form. The fixed arity is what makes
+// the dotted `DROP/ALTER INDEX <ks> . <idx>` forms LR(1)-expressible — a
+// variable-length path would make the `.` separator ambiguous (path component
+// vs. keyspace/index boundary). The leading `.` after this ref then
+// unambiguously introduces the index name.
+SimpleNamedKeyspaceRef: KeyspaceRef = {
+    <name:PermittedIdent>
+        => KeyspaceRef { namespace: None, path: vec![name], alias: None, param: None },
+    <ns:NsName> <a:PermittedIdent> "." <b:PermittedIdent> "." <c:PermittedIdent>
+        => KeyspaceRef { namespace: Some(ns), path: vec![a, b, c], alias: None, param: None },
+};
+IndexUsing: Option<String> = <u:("USING" <IndexType>)?> => u;
+IndexWhere: Expr = "WHERE" <e:Expr> => *e;
+// n1ql.y:4055 opt_index_include / 4043 opt_index_partition (parsed, not retained).
+IndexInclude: () = "INCLUDE" "(" ExprList ")" => ();
+IndexPartition: () = "PARTITION" "BY" "HASH" "(" ExprList ")" => ();
+DdlWith: Expr = "WITH" <e:Expr> => *e;
+OrReplace: bool = { "OR" "REPLACE" => true, => false };
+
+IndexKey: IndexKey = {
+    <e:Expr> <a:IkAttr*> => IndexKey { expr: *e, all: false, distinct: false, attrs: a },
+    "ALL" <e:Expr> <a:IkAttr*> => IndexKey { expr: *e, all: true, distinct: false, attrs: a },
+    "ALL" "DISTINCT" <e:Expr> <a:IkAttr*> => IndexKey { expr: *e, all: true, distinct: true, attrs: a },
+    "DISTINCT" <e:Expr> <a:IkAttr*> => IndexKey { expr: *e, all: false, distinct: true, attrs: a },
+};
+
+IkAttr: IndexKeyAttr = {
+    "ASC" => IndexKeyAttr::Asc,
+    "DESC" => IndexKeyAttr::Desc,
+    "INCLUDE" "MISSING" => IndexKeyAttr::Missing,
+    "VECTOR" => IndexKeyAttr::Vector,
+    "DENSE" "VECTOR" => IndexKeyAttr::DenseVector,
+    "SPARSE" "VECTOR" => IndexKeyAttr::SparseVector,
+};
+
+FuncName: Vec<String> = {
+    <p:KsPath> => p,
+    <ns:NsName> <p:KsPath> => { let mut v = vec![ns]; v.extend(p); v },
+};
+
+ParmList: FuncParams = {
+    => FuncParams::Named(vec![]),
+    "." "." "." => FuncParams::Varargs,
+    <ts:CommaPlus<PermittedIdent>> => FuncParams::Named(ts),
+};
+
+FuncBody: FuncBody = {
+    "{" <e:Expr> "}" => FuncBody::Inline(*e),
+    "LANGUAGE" "INLINE" "AS" <e:Expr> => FuncBody::Inline(*e),
+    "LANGUAGE" "JAVASCRIPT" "AS" <s:"str"> <at:("AT" <"str">)?> => FuncBody::Javascript { code: s, library: at },
+    "LANGUAGE" "GOLANG" "AS" <o:"str"> "AT" <l:"str"> => FuncBody::Golang { object: o, library: l },
+};
+
+// ===== Expression ladder (Phase 3) =====
+
+Expr: Box<Expr> = {
+    <l:Expr> "OR" <r:AndExpr> => bin(BinOp::Or, l, r),
+    AndExpr,
+};
+
+AndExpr: Box<Expr> = {
+    <l:AndExpr> "AND" <r:NotExpr> => bin(BinOp::And, l, r),
+    NotExpr,
+};
+
+NotExpr: Box<Expr> = {
+    "NOT" <e:NotExpr> => Box::new(Expr::Not(e)),
+    CompExpr,
+};
+
+CompExpr: Box<Expr> = {
+    <l:ConcatExpr> <op:CmpOp> <r:ConcatExpr> => bin(op, l, r),
+    <e:ConcatExpr> <n:Negate> "BETWEEN" <lo:ConcatExpr> "AND" <hi:ConcatExpr>
+        => Box::new(Expr::Between { expr: e, low: lo, high: hi, negated: n }),
+    <e:ConcatExpr> <n:Negate> "LIKE" <p:ConcatExpr> <esc:("ESCAPE" <ConcatExpr>)?>
+        => Box::new(Expr::Like { expr: e, pattern: p, escape: esc, negated: n }),
+    <e:ConcatExpr> <n:Negate> "IN" <c:ConcatExpr>
+        => Box::new(Expr::In { expr: e, collection: c, negated: n }),
+    <e:ConcatExpr> <n:Negate> "WITHIN" <c:ConcatExpr>
+        => Box::new(Expr::Within { expr: e, collection: c, negated: n }),
+    <e:ConcatExpr> "IS" <n:Negate> <k:IsTarget>
+        => Box::new(Expr::Is { expr: e, kind: k, negated: n }),
+    ConcatExpr,
+};
+
+CmpOp: BinOp = {
+    "=" => BinOp::Eq,
+    "==" => BinOp::Eq,
+    "!=" => BinOp::Ne,
+    "<" => BinOp::Lt,
+    "<=" => BinOp::Le,
+    ">" => BinOp::Gt,
+    ">=" => BinOp::Ge,
+};
+
+Negate: bool = {
+    "NOT" => true,
+    => false,
+};
+
+IsTarget: IsKind = {
+    "NULL" => IsKind::Null,
+    "MISSING" => IsKind::Missing,
+    "VALUED" => IsKind::Valued,
+};
+
+ConcatExpr: Box<Expr> = {
+    <l:ConcatExpr> "||" <r:AddExpr> => bin(BinOp::Concat, l, r),
+    AddExpr,
+};
+
+AddExpr: Box<Expr> = {
+    <l:AddExpr> "+" <r:MulExpr> => bin(BinOp::Add, l, r),
+    <l:AddExpr> "-" <r:MulExpr> => bin(BinOp::Sub, l, r),
+    MulExpr,
+};
+
+MulExpr: Box<Expr> = {
+    <l:MulExpr> "*" <r:UnaryExpr> => bin(BinOp::Mult, l, r),
+    <l:MulExpr> "/" <r:UnaryExpr> => bin(BinOp::Div, l, r),
+    <l:MulExpr> "%" <r:UnaryExpr> => bin(BinOp::Mod, l, r),
+    <l:MulExpr> "^" <r:UnaryExpr> => bin(BinOp::Pow, l, r),
+    UnaryExpr,
+};
+
+UnaryExpr: Box<Expr> = {
+    "-" <e:UnaryExpr> => Box::new(Expr::Neg(e)),
+    "EXISTS" <e:UnaryExpr> => Box::new(Expr::Exists(e)),
+    // sequence next/prev value — at UnaryExpr level so the dotted name is taken
+    // by FuncName (not split by PostfixExpr's `.field`).
+    "NEXT" "VALUE" "FOR" <n:FuncName> => Box::new(Expr::SequenceOp { next: true, name: n }),
+    "NEXTVAL" "FOR" <n:FuncName> => Box::new(Expr::SequenceOp { next: true, name: n }),
+    "PREV" "VALUE" "FOR" <n:FuncName> => Box::new(Expr::SequenceOp { next: false, name: n }),
+    "PREVVAL" "FOR" <n:FuncName> => Box::new(Expr::SequenceOp { next: false, name: n }),
+    PostfixExpr,
+};
+
+PostfixExpr: Box<Expr> = {
+    <e:PostfixExpr> "." "*" => Box::new(Expr::FieldStar(e)),
+    <e:PostfixExpr> "." <n:FieldName> => Box::new(Expr::Field { expr: e, name: n, icase: false }),
+    <e:PostfixExpr> "." <n:"identifier_icase"> => Box::new(Expr::Field { expr: e, name: n, icase: true }),
+    <e:PostfixExpr> "." "[" <i:Expr> "]" => Box::new(Expr::Element { expr: e, index: i, icase: false }),
+    <e:PostfixExpr> "." "[" <i:Expr> "]i" => Box::new(Expr::Element { expr: e, index: i, icase: true }),
+    <e:PostfixExpr> "[" "??" "]" => Box::new(Expr::RandomElement(e)),
+    <e:PostfixExpr> "[" "]" => Box::new(Expr::Slice { expr: e, start: None, end: None }),
+    <e:PostfixExpr> "[" "*" "]" => Box::new(Expr::Slice { expr: e, start: None, end: None }),
+    <e:PostfixExpr> "[" <i:Expr> "]" => Box::new(Expr::Element { expr: e, index: i, icase: false }),
+    <e:PostfixExpr> "[" <s:Expr?> ":" <en:Expr?> "]" => Box::new(Expr::Slice { expr: e, start: s, end: en }),
+    Primary,
+};
+
+Primary: Box<Expr> = {
+    Literal,
+    <name:PermittedIdent> => Box::new(Expr::Identifier { name, icase: false }),
+    <name:"identifier_icase"> => Box::new(Expr::Identifier { name, icase: true }),
+    <p:"named_param"> => Box::new(Expr::NamedParam(p)),
+    <p:"positional_param"> => Box::new(Expr::PositionalParam(p)),
+    "?" => Box::new(Expr::NextParam),
+    "SELF" => Box::new(Expr::SelfExpr),
+    "(" <Expr> ")",
+    "(" <s:FullSelect> ")" => Box::new(Expr::Subquery(s)),
+    // ( INFER ... ) parenthesized infer expression (n1ql.y:6010).
+    "(" <i:Infer> ")" => Box::new(Expr::ParenInfer(i)),
+    // function calls. REPLACE is a keyword but also a function name (n1ql.y
+    // function_name: ident | REPLACE).
+    <name:PermittedIdent> <c:CallArgs> <t:FuncTail> => mk_call(name, c, t),
+    "REPLACE" <c:CallArgs> <t:FuncTail> => mk_call("replace".to_string(), c, t),
+    // NTH_VALUE is a dedicated keyword token (n1ql.y:5712), with its special
+    // `[FROM FIRST|LAST]` modifier (n1ql.y:6242). The `FROM FIRST|LAST` keyword
+    // pair is merged into a single `from_first`/`from_last` token by the lexer
+    // adapter (lexer/mod.rs) so it cannot collide with the query FROM clause.
+    "NTH_VALUE" <c:CallArgs> <ffl:FromFirstLast?> <t:FuncTail> => mk_nth_value(c, ffl, t),
+    "[" <Comma<Expr>> "]" => Box::new(Expr::Array(<>.into_iter().map(|b| *b).collect())),
+    "{" <m:Comma<Member>> "}" => Box::new(Expr::Object(m)),
+    "CASE" <c:CaseBody> "END" => c,
+    CollectionExpr,
+};
+
+// ===== CASE =====
+
+CaseBody: Box<Expr> = {
+    // simple_case: operand WHEN..THEN..
+    <op:Expr> <w:WhenThens> <e:ElseClause?> => Box::new(Expr::Case { operand: Some(op), whens: w, els: e }),
+    // searched_case
+    <w:WhenThens> <e:ElseClause?> => Box::new(Expr::Case { operand: None, whens: w, els: e }),
+};
+
+WhenThens: Vec<(Expr, Expr)> = {
+    <mut v:WhenThens?> "WHEN" <c:ExprBare> "THEN" <r:ExprBare> => {
+        let mut v = v.take().unwrap_or_default();
+        v.push((c, r));
+        v
+    },
+};
+
+ElseClause: Box<Expr> = "ELSE" <Expr>;
+
+// ===== Collection expressions =====
+
+CollectionExpr: Box<Expr> = {
+    "ANY" <b:CollBindings> <s:Satisfies> "END"
+        => Box::new(Expr::CollPredicate { kind: CollKind::Any, bindings: b, satisfies: s }),
+    "SOME" <b:CollBindings> <s:Satisfies> "END"
+        => Box::new(Expr::CollPredicate { kind: CollKind::Any, bindings: b, satisfies: s }),
+    "EVERY" <b:CollBindings> <s:Satisfies> "END"
+        => Box::new(Expr::CollPredicate { kind: CollKind::Every, bindings: b, satisfies: s }),
+    "ANY" "AND" "EVERY" <b:CollBindings> <s:Satisfies> "END"
+        => Box::new(Expr::CollPredicate { kind: CollKind::AnyEvery, bindings: b, satisfies: s }),
+    "SOME" "AND" "EVERY" <b:CollBindings> <s:Satisfies> "END"
+        => Box::new(Expr::CollPredicate { kind: CollKind::AnyEvery, bindings: b, satisfies: s }),
+    "ARRAY" <v:Expr> "FOR" <b:CollBindings> <w:CollWhen?> "END"
+        => Box::new(Expr::CollTransform { kind: CollXform::Array, value: v, bindings: b, when: w }),
+    "FIRST" <v:Expr> "FOR" <b:CollBindings> <w:CollWhen?> "END"
+        => Box::new(Expr::CollTransform { kind: CollXform::First, value: v, bindings: b, when: w }),
+    "OBJECT" <n:Expr> ":" <v:Expr> "FOR" <b:CollBindings> <w:CollWhen?> "END"
+        => Box::new(Expr::CollObject { name: n, value: v, bindings: b, when: w }),
+};
+
+CollBindings: Vec<CollBinding> = CommaPlus<CollBinding>;
+
+CollBinding: CollBinding = {
+    <v:PermittedIdent> <w:InWithin> <e:Expr>
+        => CollBinding { name_var: None, var: v, expr: *e, within: w },
+    <nv:PermittedIdent> ":" <v:PermittedIdent> <w:InWithin> <e:Expr>
+        => CollBinding { name_var: Some(nv), var: v, expr: *e, within: w },
+};
+
+InWithin: bool = { "IN" => false, "WITHIN" => true };
+
+Satisfies: Box<Expr> = "SATISFIES" <Expr>;
+CollWhen: Box<Expr> = "WHEN" <Expr>;
+
+// (distinct, star, args)
+CallArgs: (bool, bool, Vec<Expr>) = {
+    "(" <q:Quantifier?> <args:ExprList> ")" => (q.unwrap_or(false), false, args),
+    "(" ")" => (false, false, vec![]),
+    "(" "*" ")" => (false, true, vec![]),
+};
+
+// Aggregate / window tail: FILTER (WHERE ..), [RESPECT|IGNORE] NULLS, OVER (..).
+FuncTail: (Option<Box<Expr>>, Option<NullsTreatment>, Option<Box<WindowSpec>>) = {
+    <f:Filter?> <n:NullsTreat?> <o:Over?> => (f, n, o),
+};
+
+Filter: Box<Expr> = "FILTER" "(" "WHERE" <Expr> ")";
+
+NullsTreat: NullsTreatment = {
+    "RESPECT" "NULLS" => NullsTreatment::Respect,
+    "IGNORE" "NULLS" => NullsTreatment::Ignore,
+};
+
+// `FROM FIRST|LAST` on NTH_VALUE. The `from_first`/`from_last` terminals are
+// synthesized by the lexer adapter from the `FROM FIRST`/`FROM LAST` keyword
+// pair (see lexer/mod.rs and n1ql.y:6242).
+FromFirstLast: FromFirstLast = {
+    "from_first" => FromFirstLast::First,
+    "from_last" => FromFirstLast::Last,
+};
+
+Over: Box<WindowSpec> = {
+    "OVER" <name:PermittedIdent>
+        => Box::new(WindowSpec { name: Some(name), partition: vec![], order_by: vec![], frame: None }),
+    "OVER" <w:WindowSpecParen> => w,
+};
+
+WindowSpecParen: Box<WindowSpec> = {
+    "(" <name:PermittedIdent?> <p:WinPartition?> <o:OrderBy?> <f:WindowFrame?> ")"
+        => Box::new(WindowSpec { name, partition: p.unwrap_or_default(),
+                                 order_by: o.unwrap_or_default(), frame: f }),
+};
+
+WinPartition: Vec<Expr> = "PARTITION" "BY" <ExprList>;
+
+// Named WINDOW clause (subselect): WINDOW name AS (spec), ...
+WindowClause: () = "WINDOW" <CommaPlus<WindowTerm>> => ();
+WindowTerm: () = <PermittedIdent> "AS" WindowSpecParen => ();
+
+WindowFrame: WindowFrame = <u:FrameUnit> <e:FrameExtents> FrameExclusion? => WindowFrame { unit: u, extents: e };
+
+FrameUnit: FrameUnit = {
+    "ROWS" => FrameUnit::Rows,
+    "RANGE" => FrameUnit::Range,
+    "GROUPS" => FrameUnit::Groups,
+};
+
+FrameExtents: Vec<FrameExtent> = {
+    <e:FrameExtent> => vec![e],
+    "BETWEEN" <a:FrameExtent> "AND" <b:FrameExtent> => vec![a, b],
+};
+
+FrameExtent: FrameExtent = {
+    "UNBOUNDED" "PRECEDING" => FrameExtent { bound: FrameBound::UnboundedPreceding, value: None },
+    "UNBOUNDED" "FOLLOWING" => FrameExtent { bound: FrameBound::UnboundedFollowing, value: None },
+    "CURRENT" "ROW" => FrameExtent { bound: FrameBound::CurrentRow, value: None },
+    <e:Expr> "PRECEDING" => FrameExtent { bound: FrameBound::ValuePreceding, value: Some(e) },
+    <e:Expr> "FOLLOWING" => FrameExtent { bound: FrameBound::ValueFollowing, value: Some(e) },
+};
+
+FrameExclusion: () = {
+    "EXCLUDE" "NO" "OTHERS" => (),
+    "EXCLUDE" "CURRENT" "ROW" => (),
+    "EXCLUDE" "GROUP" => (),
+    "EXCLUDE" "TIES" => (),
+};
+
+Quantifier: bool = {
+    "DISTINCT" => true,
+    "ALL" => false,
+};
+
+// member: expr COLON expr | expr (shorthand). The key expr covers string
+// literals (`{"k": v}`), identifiers (`{k: v}`), and any expression.
+Member: ObjectEntry = {
+    <k:Expr> ":" <v:Expr> => ObjectEntry { key: Some(*k), value: *v },
+    <e:Expr> => ObjectEntry { key: None, value: *e },
+};
+
+Literal: Box<Expr> = {
+    "NULL" => Box::new(Expr::Null),
+    "MISSING" => Box::new(Expr::Missing),
+    "TRUE" => Box::new(Expr::Bool(true)),
+    "FALSE" => Box::new(Expr::Bool(false)),
+    <n:"int"> => Box::new(Expr::Int(n)),
+    <n:"num"> => Box::new(Expr::Num(n)),
+    <s:"str"> => Box::new(Expr::Str(s)),
+};
+
+// Bare (unboxed) expr, for lists that collect owned Expr.
+ExprBare: Expr = <e:Expr> => *e;
+
+// Non-empty comma list of bare exprs (function args / exclude); no trailing comma.
+ExprList: Vec<Expr> = {
+    <mut v:(<Expr> ",")*> <e:Expr> => { v.push(e); v.into_iter().map(|b| *b).collect() }
+};
+
+// Possibly-empty comma-separated list (array/object elements).
+Comma<T>: Vec<T> = {
+    <mut v:(<T> ",")*> <e:T?> => match e {
+        None => v,
+        Some(e) => { v.push(e); v }
+    }
+};
+
+// Non-empty comma-separated list.
+CommaPlus<T>: Vec<T> = {
+    <mut v:(<T> ",")*> <e:T> => { v.push(e); v }
+};
+
+extern {
+    type Location = usize;
+    type Error = LexError;
+
+    enum Token {
+        // value-bearing
+        "int" => Token::Int(<i64>),
+        "num" => Token::Num(<f64>),
+        "str" => Token::Str(<String>),
+        "identifier" => Token::Ident(<String>),
+        "identifier_icase" => Token::IdentIcase(<String>),
+        "namespace_id" => Token::NamespaceId(<String>),
+        "from_first" => Token::FromFirst,
+        "from_last" => Token::FromLast,
+        "named_param" => Token::NamedParam(<String>),
+        "positional_param" => Token::PositionalParam(<i64>),
+        "optim_hints" => Token::OptimHints(<String>),
+        // symbols
+        "." => Token::Dot,
+        "+" => Token::Plus,
+        "-" => Token::Minus,
+        "*" => Token::Star,
+        "/" => Token::Div,
+        "%" => Token::Mod,
+        "^" => Token::Pow,
+        "==" => Token::DoubleEq,
+        "=" => Token::Eq,
+        "!=" => Token::Ne,
+        "<" => Token::Lt,
+        "<=" => Token::Le,
+        ">" => Token::Gt,
+        ">=" => Token::Ge,
+        "||" => Token::Concat,
+        "(" => Token::LParen,
+        ")" => Token::RParen,
+        "{" => Token::LBrace,
+        "}" => Token::RBrace,
+        "," => Token::Comma,
+        ":" => Token::Colon,
+        "[" => Token::LBracket,
+        "]" => Token::RBracket,
+        "]i" => Token::RBracketIcase,
+        ";" => Token::Semi,
+        "??" => Token::RandomElement,
+        "?" => Token::NextParam,
+        // operator keywords
+        "OR" => Token::Or,
+        "AND" => Token::And,
+        "NOT" => Token::Not,
+        "IS" => Token::Is,
+        "NULL" => Token::Null,
+        "MISSING" => Token::Missing,
+        "VALUED" => Token::Valued,
+        "BETWEEN" => Token::Between,
+        "LIKE" => Token::Like,
+        "ESCAPE" => Token::Escape,
+        "IN" => Token::In,
+        "WITHIN" => Token::Within,
+        "EXISTS" => Token::Exists,
+        "TRUE" => Token::True,
+        "FALSE" => Token::False,
+        "DISTINCT" => Token::Distinct,
+        "ALL" => Token::All,
+        // CASE / collection
+        "CASE" => Token::Case,
+        "WHEN" => Token::When,
+        "THEN" => Token::Then,
+        "ELSE" => Token::Else,
+        "END" => Token::End,
+        "ANY" => Token::Any,
+        "SOME" => Token::Some,
+        "EVERY" => Token::Every,
+        "SATISFIES" => Token::Satisfies,
+        "ARRAY" => Token::Array,
+        "FIRST" => Token::First,
+        "OBJECT" => Token::Object,
+        // statement keywords
+        "SELECT" => Token::Select,
+        "FROM" => Token::From,
+        "WHERE" => Token::Where,
+        "GROUP" => Token::Group,
+        "BY" => Token::By,
+        "HAVING" => Token::Having,
+        "LET" => Token::Let,
+        "LETTING" => Token::Letting,
+        "ORDER" => Token::Order,
+        "LIMIT" => Token::Limit,
+        "OFFSET" => Token::Offset,
+        "ASC" => Token::Asc,
+        "DESC" => Token::Desc,
+        "NULLS" => Token::Nulls,
+        "FIRST" => Token::First,
+        "LAST" => Token::Last,
+        "AS" => Token::As,
+        "JOIN" => Token::Join,
+        "NEST" => Token::Nest,
+        "UNNEST" => Token::Unnest,
+        "FLATTEN" => Token::Flatten,
+        "INNER" => Token::Inner,
+        "LEFT" => Token::Left,
+        "RIGHT" => Token::Right,
+        "OUTER" => Token::Outer,
+        "ON" => Token::On,
+        "KEYS" => Token::Keys,
+        "KEY" => Token::Key,
+        "PRIMARY" => Token::Primary,
+        "VALIDATE" => Token::Validate,
+        "FOR" => Token::For,
+        "LATERAL" => Token::Lateral,
+        "USE" => Token::Use,
+        "INDEX" => Token::Index,
+        "USING" => Token::Using,
+        "GSI" => Token::Gsi,
+        "FTS" => Token::Fts,
+        "VIEW" => Token::View,
+        "NL" => Token::Nl,
+        "UNION" => Token::Union,
+        "INTERSECT" => Token::Intersect,
+        "EXCEPT" => Token::Except,
+        "RAW" => Token::Raw,
+        "ELEMENT" => Token::Element,
+        "VALUE" => Token::Value,
+        "EXCLUDE" => Token::Exclude,
+        // DML / wrappers
+        "INSERT" => Token::Insert,
+        "UPSERT" => Token::Upsert,
+        "INTO" => Token::Into,
+        "VALUES" => Token::Values,
+        "OPTIONS" => Token::Options,
+        "RETURNING" => Token::Returning,
+        "EXPLAIN" => Token::Explain,
+        "ADVISE" => Token::Advise,
+        "PREPARE" => Token::Prepare,
+        "EXECUTE" => Token::Execute,
+        "FORCE" => Token::Force,
+        "SAVE" => Token::Save,
+        // alias keywords
+        "DEFAULT" => Token::Default,
+        "USER" => Token::User,
+        "USERS" => Token::Users,
+        "SEQUENCE" => Token::Sequence,
+        "DENSE" => Token::Dense,
+        "MULTI" => Token::Multi,
+        "SPARSE" => Token::Sparse,
+        "VECTOR" => Token::Vector,
+        "CYCLE" => Token::Cycle,
+        "SOURCE" => Token::Source,
+        "CATALOG" => Token::Catalog,
+        "CONSUME" => Token::Consume,
+        "TYPE" => Token::Type,
+        "SNAPSHOT" => Token::Snapshot,
+        "TIMESTAMP" => Token::Timestamp,
+        "CREDENTIALSTORE" => Token::Credentialstore,
+        "EXTERNAL" => Token::External,
+        "REPLACE" => Token::Replace,
+        // aggregate / window
+        "NTH_VALUE" => Token::NthValue,
+        "FILTER" => Token::Filter,
+        "RESPECT" => Token::Respect,
+        "IGNORE" => Token::Ignore,
+        "OVER" => Token::Over,
+        "PARTITION" => Token::Partition,
+        "ROWS" => Token::Rows,
+        "RANGE" => Token::Range,
+        "GROUPS" => Token::Groups,
+        "UNBOUNDED" => Token::Unbounded,
+        "PRECEDING" => Token::Preceding,
+        "FOLLOWING" => Token::Following,
+        "CURRENT" => Token::Current,
+        "ROW" => Token::Row,
+        "NO" => Token::No,
+        "OTHERS" => Token::Others,
+        "TIES" => Token::Ties,
+        // DML
+        "UPDATE" => Token::Update,
+        "DELETE" => Token::Delete,
+        "MERGE" => Token::Merge,
+        "SET" => Token::Set,
+        "UNSET" => Token::Unset,
+        "MATCHED" => Token::Matched,
+        "WITH" => Token::With,
+        "RECURSIVE" => Token::Recursive,
+        "SYSTEM" => Token::System,
+        // DDL
+        "CREATE" => Token::Create,
+        "DROP" => Token::Drop,
+        "SCOPE" => Token::Scope,
+        "COLLECTION" => Token::Collection,
+        "BUCKET" => Token::Bucket,
+        "DATABASE" => Token::Database,
+        "FLUSH" => Token::Flush,
+        "TRUNCATE" => Token::Truncate,
+        "FUNCTION" => Token::Function,
+        "LANGUAGE" => Token::Language,
+        "INLINE" => Token::Inline,
+        "JAVASCRIPT" => Token::Javascript,
+        "GOLANG" => Token::Golang,
+        "INCLUDE" => Token::Include,
+        "AT" => Token::At,
+        "IF" => Token::If,
+        "HASH" => Token::Hash,
+        "BUILD" => Token::Build,
+        "PROBE" => Token::Probe,
+        // statistics / infer
+        "STATISTICS" => Token::Statistics,
+        "ANALYZE" => Token::Analyze,
+        "KEYSPACE" => Token::Keyspace,
+        // sequences
+        "RESTART" => Token::Restart,
+        "INCREMENT" => Token::Increment,
+        "MAXVALUE" => Token::Maxvalue,
+        "MINVALUE" => Token::Minvalue,
+        "CACHE" => Token::Cache,
+        // groups / grants
+        "ROLES" => Token::Roles,
+        "ROLE" => Token::Role,
+        "GRANT" => Token::Grant,
+        "REVOKE" => Token::Revoke,
+        "PASSWORD" => Token::Password,
+        // transactions
+        "START" => Token::Start,
+        "BEGIN" => Token::Begin,
+        "COMMIT" => Token::Commit,
+        "ROLLBACK" => Token::Rollback,
+        "TRAN" => Token::Tran,
+        "TRANSACTION" => Token::Transaction,
+        "WORK" => Token::Work,
+        "SAVEPOINT" => Token::Savepoint,
+        "TO" => Token::To,
+        "ISOLATION" => Token::Isolation,
+        "LEVEL" => Token::Level,
+        "READ" => Token::Read,
+        "COMMITTED" => Token::Committed,
+        // misc
+        "SELF" => Token::Self_,
+        "RESTRICT" => Token::Restrict,
+        "ALTER" => Token::Alter,
+        "INFER" => Token::Infer,
+        "WINDOW" => Token::Window,
+        "NEXT" => Token::Next,
+        "NEXTVAL" => Token::Nextval,
+        "PREV" => Token::Prev,
+        "PREVVAL" => Token::Prevval,
+    }
+}
